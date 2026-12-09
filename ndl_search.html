@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>国立国会図書館 デジタル資料検索・CSV出力</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      max-width: 960px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      line-height: 1.6;
+      color: #222;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      align-items: center;
+    }
+    input[type="text"], input[type="number"], select {
+      padding: 0.5rem;
+      font-size: 1rem;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+    }
+    button {
+      padding: 0.55rem 1rem;
+      font-size: 1rem;
+      cursor: pointer;
+      background: #1a56db;
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+    }
+    button:disabled {
+      background: #9ca3af;
+      cursor: not-allowed;
+    }
+    button.secondary {
+      background: #047857;
+    }
+    .status {
+      margin: 0.5rem 0 1rem;
+      font-size: 0.95rem;
+      color: #444;
+    }
+    .error {
+      color: #b91c1c;
+      background: #fef2f2;
+      padding: 0.75rem;
+      border-radius: 4px;
+      margin-bottom: 1rem;
+      display: none;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 1rem;
+      font-size: 0.9rem;
+    }
+    th, td {
+      border: 1px solid #d1d5db;
+      padding: 0.5rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #f3f4f6;
+    }
+    a {
+      color: #1a56db;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <h1>国立国会図書館 資料一覧作成ツール</h1>
+
+  <div class="controls">
+    <select id="field">
+      <option value="anywhere">キーワード全体 (anywhere)</option>
+      <option value="title">タイトル (title)</option>
+      <option value="creator">著者・作成者 (creator)</option>
+    </select>
+    <input type="text" id="keyword" value="中論" placeholder="検索キーワードを入力" />
+    <label>
+      最大件数:
+      <input type="number" id="maxRecords" value="30" min="1" max="200" style="width: 70px;" />
+    </label>
+    <button id="searchBtn">検索実行</button>
+    <button id="csvBtn" class="secondary" disabled>CSVダウンロード</button>
+  </div>
+
+  <div id="errorBox" class="error"></div>
+  <div id="status" class="status">キーワードを入力して「検索実行」を押してください。</div>
+
+  <table id="resultTable" style="display: none;">
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>タイトル</th>
+        <th>著者・作成者</th>
+        <th>出版年</th>
+        <th>リンク</th>
+      </tr>
+    </thead>
+    <tbody id="resultBody"></tbody>
+  </table>
+
+  <script>
+    const SRU_ENDPOINT = "https://ndlsearch.ndl.go.jp/api/sru";
+    let currentRecords = [];
+
+    const searchBtn = document.getElementById("searchBtn");
+    const csvBtn = document.getElementById("csvBtn");
+    const statusEl = document.getElementById("status");
+    const errorBox = document.getElementById("errorBox");
+    const resultTable = document.getElementById("resultTable");
+    const resultBody = document.getElementById("resultBody");
+
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+    }
+
+    function clearError() {
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+    }
+
+    function sleep(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function fetchNDLRecords(cqlQuery, maxRecords = 30, pageSize = 20) {
+      const records = [];
+      let startRecord = 1;
+      const parser = new DOMParser();
+
+      while (records.length < maxRecords) {
+        const currentLimit = Math.min(pageSize, maxRecords - records.length);
+        const params = new URLSearchParams({
+          operation: "searchRetrieve",
+          version: "1.2",
+          query: cqlQuery,
+          startRecord: String(startRecord),
+          maximumRecords: String(currentLimit),
+          recordSchema: "dcndl_simple"
+        });
+
+        statusEl.textContent = `取得中... (${records.length} / ${maxRecords} 件)`;
+
+        const response = await fetch(`${SRU_ENDPOINT}?${params.toString()}`);
+        if (!response.ok) {
+          throw new Error(`HTTPエラー: ${response.status}`);
+        }
+
+        const xmlText = await response.text();
+        const xmlDoc = parser.parseFromString(xmlText, "application/xml");
+
+        const parseErr = xmlDoc.querySelector("parsererror");
+        if (parseErr) {
+          throw new Error("XMLの解析に失敗しました。");
+        }
+
+        const recordNodes = xmlDoc.getElementsByTagNameNS("http://www.loc.gov/zing/srw/", "record");
+        if (!recordNodes || recordNodes.length === 0) {
+          break;
+        }
+
+        for (const rec of recordNodes) {
+          const recordDataEl = rec.getElementsByTagNameNS("http://www.loc.gov/zing/srw/", "recordData")[0];
+          if (!recordDataEl) continue;
+
+          let innerDoc = recordDataEl;
+          // recordDataの中身がエスケープされた文字列XMLの場合
+          if (recordDataEl.children.length === 0 && recordDataEl.textContent.trim().startsWith("<")) {
+            innerDoc = parser.parseFromString(recordDataEl.textContent, "application/xml");
+          }
+
+          const getFirstText = (ns, tag) => {
+            const el = innerDoc.getElementsByTagNameNS(ns, tag)[0];
+            return el ? el.textContent.trim() : "";
+          };
+
+          const title = getFirstText("http://purl.org/dc/elements/1.1/", "title");
+          const creator = getFirstText("http://purl.org/dc/elements/1.1/", "creator");
+          const date =
+            getFirstText("http://purl.org/dc/terms/", "issued") ||
+            getFirstText("http://purl.org/dc/elements/1.1/", "date");
+
+          const idNodes = innerDoc.getElementsByTagNameNS("http://purl.org/dc/elements/1.1/", "identifier");
+          const identifiers = Array.from(idNodes)
+            .map(el => el.textContent.trim())
+            .filter(Boolean);
+
+          const dlUrl = identifiers.find(i => i.includes("dl.ndl.go.jp")) || "";
+          const ndlUrl = identifiers.find(i => i.includes("ndlsearch.ndl.go.jp") || i.includes("iss.ndl.go.jp")) || "";
+
+          records.push({
+            title,
+            creator,
+            date,
+            dlUrl,
+            ndlUrl,
+            identifiers: identifiers.join(" | ")
+          });
+        }
+
+        startRecord += recordNodes.length;
+        if (records.length < maxRecords) {
+          await sleep(1000); // サーバー負荷軽減のため1秒待機
+        }
+      }
+
+      return records;
+    }
+
+    function renderTable(records) {
+      resultBody.innerHTML = "";
+      if (records.length === 0) {
+        resultTable.style.display = "none";
+        return;
+      }
+
+      records.forEach((item, idx) => {
+        const tr = document.createElement("tr");
+
+        const tdIdx = document.createElement("td");
+        tdIdx.textContent = idx + 1;
+
+        const tdTitle = document.createElement("td");
+        tdTitle.textContent = item.title || "(タイトルなし)";
+
+        const tdCreator = document.createElement("td");
+        tdCreator.textContent = item.creator;
+
+        const tdDate = document.createElement("td");
+        tdDate.textContent = item.date;
+
+        const tdLink = document.createElement("td");
+        const targetUrl = item.dlUrl || item.ndlUrl;
+        if (targetUrl) {
+          const a = document.createElement("a");
+          a.href = targetUrl;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = item.dlUrl ? "デジコレで開く" : "NDLサーチで開く";
+          tdLink.appendChild(a);
+        }
+
+        tr.append(tdIdx, tdTitle, tdCreator, tdDate, tdLink);
+        resultBody.appendChild(tr);
+      });
+
+      resultTable.style.display = "table";
+    }
+
+    function downloadCSV(records) {
+      const headers = ["title", "creator", "date", "dl_url", "ndl_url", "identifiers"];
+      const escapeCSV = (val) => `"${String(val ?? "").replace(/"/g, '""')}"`;
+
+      const lines = [
+        headers.join(","),
+        ...records.map(r =>
+          [r.title, r.creator, r.date, r.dlUrl, r.ndlUrl, r.identifiers].map(escapeCSV).join(",")
+        )
+      ];
+
+      // Excelでも文字化けしないようUTF-8 BOMを付与
+      const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+      const blob = new Blob([bom, lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "ndl_list.csv";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    searchBtn.addEventListener("click", async () => {
+      clearError();
+      const field = document.getElementById("field").value;
+      const keyword = document.getElementById("keyword").value.trim();
+      const maxRecords = parseInt(document.getElementById("maxRecords").value, 10) || 30;
+
+      if (!keyword) {
+        showError("キーワードを入力してください。");
+        return;
+      }
+
+      searchBtn.disabled = true;
+      csvBtn.disabled = true;
+      currentRecords = [];
+      resultTable.style.display = "none";
+
+      try {
+        const safeKeyword = keyword.replace(/"/g, '\\"');
+        const cqlQuery = `${field}="${safeKeyword}"`;
+        const records = await fetchNDLRecords(cqlQuery, maxRecords);
+        currentRecords = records;
+        renderTable(records);
+        statusEl.textContent = `完了: ${records.length} 件取得しました。`;
+        csvBtn.disabled = records.length === 0;
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "検索に失敗しました。";
+        showError(
+          `取得エラー: ${err.message}（※ブラウザのCORS制限によりブロックされた場合は、ローカルプロキシ経由またはPython版をご利用ください）`
+        );
+      } finally {
+        searchBtn.disabled = false;
+      }
+    });
+
+    csvBtn.addEventListener("click", () => {
+      if (currentRecords.length > 0) {
+        downloadCSV(currentRecords);
+      }
+    });
+  </script>
+</body>
+</html>
